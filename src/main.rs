@@ -130,7 +130,7 @@ fn create_agent(directory: PathBuf, config: ClientConfig, workspace: PathBuf) ->
         Box::new(OpenAiClient::new(api_key, base_url)),
         Box::new(JsonlSessionStore::new(directory)),
         Box::new(Assistant::new(vec![
-            Box::new(BashTool),
+            Box::new(BashTool::new(workspace.clone())),
             Box::new(ReadTool::new(workspace.clone())),
             Box::new(EditTool::new(workspace)),
         ])?),

@@ -1,10 +1,12 @@
 use std::io::Read;
+use std::path::PathBuf;
 use std::process::{Child, Command, ExitStatus, Stdio};
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, bail};
 use serde_json::{Value, json};
 use crate::domain::tool::{Tool, ToolDefinition};
+use super::landlock::Ruleset;
 
 const TIMEOUT: Duration = Duration::from_secs(120);
 const OUTPUT_LIMIT: usize = 1024 * 1024;
@@ -30,7 +32,7 @@ impl Drop for Job {
     }
 }
 
-fn run_command(command: &str, timeout: Duration, limit: usize) -> anyhow::Result<String> {
+fn command_process(command: &str) -> Command {
     let mut process = Command::new("bash");
     process.arg("-c").arg(command).stdout(Stdio::piped()).stderr(Stdio::piped());
     #[cfg(unix)]
@@ -38,7 +40,16 @@ fn run_command(command: &str, timeout: Duration, limit: usize) -> anyhow::Result
         use std::os::unix::process::CommandExt;
         process.process_group(0);
     }
-    let mut job = Job { child: process.spawn().context("starting bash")?, finished: false };
+    process
+}
+
+fn run_command(command: &str, timeout: Duration, limit: usize) -> anyhow::Result<String> {
+    let child = command_process(command).spawn().context("starting bash")?;
+    capture_command(child, timeout, limit)
+}
+
+fn capture_command(child: Child, timeout: Duration, limit: usize) -> anyhow::Result<String> {
+    let mut job = Job { child, finished: false };
     let stdout = job.child.stdout.take().context("opening bash stdout")?;
     let stderr = job.child.stderr.take().context("opening bash stderr")?;
     let (status, stdout, stderr, truncated) =
@@ -177,7 +188,19 @@ fn capture(
     }
 }
 
-pub struct BashTool;
+pub struct BashTool {
+    workspace: PathBuf,
+}
+
+impl BashTool {
+    pub fn new(workspace: PathBuf) -> Self { Self { workspace } }
+}
+
+fn parse_command(arguments: &Value) -> anyhow::Result<&str> {
+    let object = arguments.as_object().context("bash arguments must be an object")?;
+    if object.len() != 1 { bail!("bash accepts only the command argument"); }
+    object.get("command").and_then(Value::as_str).context("command must be a string")
+}
 
 impl Tool for BashTool {
     fn name(&self) -> &str { "bash" }
@@ -185,7 +208,7 @@ impl Tool for BashTool {
     fn definition(&self) -> ToolDefinition {
         ToolDefinition {
             name: "bash".into(),
-            description: "Run a shell command after explicit user approval; this is not sandboxed.".into(),
+            description: "Run a shell command. When available, filesystem writes are confined to the workspace; otherwise explicit user approval is required. Reads and networking are not restricted.".into(),
             parameters: json!({
                 "type": "object",
                 "properties": {"command": {"type": "string", "description": "Shell command"}},
@@ -196,10 +219,21 @@ impl Tool for BashTool {
     }
 
     fn execute(&self, arguments: &Value) -> anyhow::Result<String> {
-        let object = arguments.as_object().context("bash arguments must be an object")?;
-        if object.len() != 1 { bail!("bash accepts only the command argument"); }
-        let command = object.get("command").and_then(Value::as_str).context("command must be a string")?;
-        run_command(command, TIMEOUT, OUTPUT_LIMIT)
+        run_command(parse_command(arguments)?, TIMEOUT, OUTPUT_LIMIT)
+    }
+
+    fn try_execute_without_approval(&self, arguments: &Value) -> Option<anyhow::Result<String>> {
+        let command = match parse_command(arguments) {
+            Ok(command) => command,
+            Err(error) => return Some(Err(error)),
+        };
+        let ruleset = Ruleset::prepare(&self.workspace).ok()?;
+        let mut process = command_process(command);
+        ruleset.install_on_spawn(&mut process);
+        // A failed spawn (including a failed pre-exec hook) never runs bash.
+        // Once spawn succeeds, capture errors must not trigger a second execution.
+        let child = process.spawn().ok()?;
+        Some(capture_command(child, TIMEOUT, OUTPUT_LIMIT))
     }
 }
 
@@ -207,6 +241,128 @@ impl Tool for BashTool {
 mod tests {
     use super::*;
     use std::sync::atomic::{AtomicU64, Ordering};
+
+    struct TestDir(PathBuf);
+
+    impl TestDir {
+        fn new() -> Self {
+            static NEXT: AtomicU64 = AtomicU64::new(0);
+            let path = std::env::temp_dir().join(format!(
+                "toy-agent-landlock-{}-{}", std::process::id(), NEXT.fetch_add(1, Ordering::Relaxed)
+            ));
+            std::fs::create_dir(&path).unwrap();
+            Self(path.canonicalize().unwrap())
+        }
+    }
+
+    impl Drop for TestDir {
+        fn drop(&mut self) { let _ = std::fs::remove_dir_all(&self.0); }
+    }
+
+    fn shell_path(path: &std::path::Path) -> String {
+        format!("'{}'", path.to_str().unwrap().replace('\'', "'\\''"))
+    }
+
+    #[test]
+    fn unavailable_sandbox_requests_approval_without_running() {
+        let dir = TestDir::new();
+        let marker = dir.0.join("marker");
+        let tool = BashTool::new(dir.0.join("missing"));
+        let args = json!({"command": format!("printf ran > {}", shell_path(&marker))});
+        assert!(tool.try_execute_without_approval(&args).is_none());
+        assert!(!marker.exists());
+        let output = tool.execute(&args).unwrap();
+        assert!(output.contains("exit status: exit status: 0"), "{output}");
+        assert_eq!(std::fs::read(&marker).unwrap(), b"ran");
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn symlink_workspace_requests_approval_without_running() {
+        use std::os::unix::fs::symlink;
+        let dir = TestDir::new();
+        let workspace = dir.0.join("workspace");
+        std::fs::create_dir(&workspace).unwrap();
+        let link = dir.0.join("workspace-link");
+        symlink(&workspace, &link).unwrap();
+        let marker = workspace.join("marker");
+        let tool = BashTool::new(link);
+        let args = json!({"command": format!("printf ran > {}", shell_path(&marker))});
+        assert!(tool.try_execute_without_approval(&args).is_none());
+        assert!(!marker.exists());
+    }
+
+    #[cfg(not(target_os = "linux"))]
+    #[test]
+    fn non_linux_requests_approval_for_valid_workspace() {
+        let dir = TestDir::new();
+        let marker = dir.0.join("marker");
+        let tool = BashTool::new(dir.0.clone());
+        let args = json!({"command": format!("printf ran > {}", shell_path(&marker))});
+        assert!(tool.try_execute_without_approval(&args).is_none());
+        assert!(!marker.exists());
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn sandbox_confines_writes_including_children_and_symlinks() {
+        use std::os::unix::fs::symlink;
+        let dir = TestDir::new();
+        let workspace = dir.0.join("workspace");
+        std::fs::create_dir(&workspace).unwrap();
+        let abi = unsafe {
+            libc::syscall(libc::SYS_landlock_create_ruleset, std::ptr::null::<u8>(), 0, 1u32)
+        };
+        if abi < 0 {
+            let error = std::io::Error::last_os_error();
+            assert!(matches!(error.raw_os_error(), Some(libc::ENOSYS | libc::EOPNOTSUPP | libc::EPERM | libc::EACCES)), "unexpected Landlock probe failure: {error}");
+            eprintln!("Landlock unavailable; confinement test skipped: {error}");
+            return;
+        }
+        if abi < 3 {
+            eprintln!("Landlock ABI {abi} lacks required write protections; confinement test skipped");
+            return;
+        }
+        Ruleset::prepare(&workspace).expect("supported Landlock must prepare the workspace ruleset");
+        let outside = dir.0.join("outside");
+        std::fs::write(&outside, b"original").unwrap();
+        let link = workspace.join("link");
+        symlink(&outside, &link).unwrap();
+        let tool = BashTool::new(workspace.clone());
+        let run = |command: String| {
+            tool.try_execute_without_approval(&json!({"command": command}))
+                .expect("prepared Landlock ruleset must install on spawn")
+                .unwrap()
+        };
+        let inside = workspace.join("inside");
+        let output = run(format!("printf first > {0}; printf second >> {0}; rm {0}; printf final > {0}", shell_path(&inside)));
+        assert!(output.contains("exit status: exit status: 0"), "{output}");
+        assert_eq!(std::fs::read(&inside).unwrap(), b"final");
+
+        let created = dir.0.join("created");
+        for command in [
+            format!("printf bad > {}", shell_path(&created)),
+            format!("printf bad > {}", shell_path(&outside)),
+            format!("printf bad > {}", shell_path(&link)),
+            format!("bash -c 'printf bad > \"$1\"' _ {}", shell_path(&outside)),
+            format!("mv {} {}", shell_path(&outside), shell_path(&workspace.join("moved"))),
+        ] {
+            let output = run(command);
+            assert!(!output.contains("exit status: exit status: 0"), "{output}");
+            assert_eq!(std::fs::read(&outside).unwrap(), b"original");
+            assert!(!created.exists());
+        }
+    }
+
+    #[test]
+    fn invalid_arguments_return_the_same_error_without_approval() {
+        let dir = TestDir::new();
+        let tool = BashTool::new(dir.0.clone());
+        let args = json!({"command": 42});
+        let expected = tool.execute(&args).unwrap_err().to_string();
+        let actual = tool.try_execute_without_approval(&args).unwrap().unwrap_err().to_string();
+        assert_eq!(actual, expected);
+    }
 
     #[test]
     fn preserves_stdout_stderr_and_exit_status() {
