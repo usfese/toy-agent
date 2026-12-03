@@ -148,15 +148,21 @@ impl AgentService {
                         &session.messages,
                         call,
                     ) {
-                        Ok(Decision::Allowed) => match self.approval.approve(call) {
-                            Ok(Decision::Allowed) => match tool.execute(&call.arguments) {
+                        Ok(Decision::Allowed) => match tool.try_execute_without_approval(&call.arguments) {
+                            Some(result) => match result {
                                 Ok(output) => output,
                                 Err(error) => format!("Tool execution failed: {error:#}"),
                             },
-                            Ok(Decision::Rejected { reason }) => {
-                                format!("Tool call rejected by user: {reason}")
-                            }
-                            Err(error) => format!("Tool approval failed; call rejected: {error:#}"),
+                            None => match self.approval.approve(call) {
+                                Ok(Decision::Allowed) => match tool.execute(&call.arguments) {
+                                    Ok(output) => output,
+                                    Err(error) => format!("Tool execution failed: {error:#}"),
+                                },
+                                Ok(Decision::Rejected { reason }) => {
+                                    format!("Tool call rejected by user: {reason}")
+                                }
+                                Err(error) => format!("Tool approval failed; call rejected: {error:#}"),
+                            },
                         },
                         Ok(Decision::Rejected { reason }) => {
                             format!("Tool call rejected by AI reviewer: {reason}")
@@ -536,6 +542,65 @@ mod tests {
             assert_eq!(executions.get(), expected_exec);
             assert!(saved.borrow().as_ref().unwrap().messages.iter().any(|message|
                 matches!(message, Message::ToolResult { content, .. } if content.contains(expected_result))));
+        }
+    }
+
+    #[test]
+    fn safe_tool_execution_still_requires_ai_review_but_skips_human_approval() {
+        use crate::domain::tool::Tool;
+        use std::cell::Cell;
+
+        struct Model(bool);
+        impl ModelClient for Model {
+            fn generate(&self, context: &Context<'_>, _: &ModelSetting) -> anyhow::Result<AssistantMessage> {
+                if context.instruction.contains("你是工具调用审查角色") {
+                    return Ok(AssistantMessage {
+                        content: if self.0 { r#"{"decision":"allowed"}"# } else { r#"{"decision":"rejected","reason":"unsafe"}"# }.into(),
+                        tool_calls: vec![],
+                    });
+                }
+                if matches!(context.messages.last(), Some(Message::ToolResult { .. })) {
+                    return Ok(AssistantMessage { content: "done".into(), tool_calls: vec![] });
+                }
+                Ok(AssistantMessage { content: String::new(), tool_calls: vec![ToolCall {
+                    id: "call".into(), name: "safe".into(), arguments: serde_json::json!({}),
+                }] })
+            }
+        }
+        struct SafeTool(Rc<Cell<usize>>);
+        impl Tool for SafeTool {
+            fn name(&self) -> &str { "safe" }
+            fn definition(&self) -> ToolDefinition {
+                ToolDefinition { name: "safe".into(), description: String::new(), parameters: serde_json::json!({}) }
+            }
+            fn try_execute_without_approval(&self, _: &serde_json::Value) -> Option<anyhow::Result<String>> {
+                self.0.set(self.0.get() + 1);
+                Some(Ok("safe result".into()))
+            }
+            fn execute(&self, _: &serde_json::Value) -> anyhow::Result<String> {
+                panic!("safe path must not use the approval path")
+            }
+        }
+        struct NoApproval;
+        impl ToolApproval for NoApproval {
+            fn approve(&self, _: &ToolCall) -> anyhow::Result<Decision> {
+                panic!("safe call must not ask for approval")
+            }
+        }
+        for allowed in [true, false] {
+            let saved = Rc::new(RefCell::new(None));
+            let executions = Rc::new(Cell::new(0));
+            let mut agent = AgentService::new(
+                Box::new(Model(allowed)), Box::new(Store(saved.clone())),
+                Box::new(Assistant::new(vec![Box::new(SafeTool(executions.clone()))]).unwrap()),
+                ToolCallReviewer::new(), Box::new(NoApproval),
+                ModelSetting { model_id: "m".into() }, 2,
+            ).unwrap();
+            assert_eq!(agent.chat("s", "request").unwrap(), "done");
+            assert_eq!(executions.get(), usize::from(allowed));
+            let expected = if allowed { "safe result" } else { "rejected by AI reviewer" };
+            assert!(saved.borrow().as_ref().unwrap().messages.iter().any(|message|
+                matches!(message, Message::ToolResult { content, .. } if content.contains(expected))));
         }
     }
 
